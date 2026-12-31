@@ -1,0 +1,11 @@
+{
+  "name": "TrailPulse Offline Trail GPS",
+  "short_name": "TrailPulse",
+  "description": "Offline-first mountain & ultra-trail GPS viewer, COROS-calibrated GPX math, hyperlocal weather, and safety check-in.",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#0f172a",
+  "theme_color": "#0f172a",
+  "orientation": "portrait-primary",
+  "icons": []
+}
