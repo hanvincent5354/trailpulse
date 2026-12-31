@@ -1,19 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import {
-  BatteryCharging,
-  CloudSun,
-  Map as MapIcon,
-  Moon,
-  Route,
-  ShieldAlert,
-  Sun,
-} from 'lucide-react';
+import { CloudSun, Compass, Map as MapIcon, Shield } from 'lucide-react';
 import type {
   QueuedSafetyItem,
   RouteWeatherCache,
   SafetyCheckInPayload,
   StorageDiagnostics,
-  TrackPoint,
   TrailRoute,
 } from './types';
 import { createSampleRoutes } from './core/gpx/sampleRoutes';
@@ -29,26 +20,23 @@ import {
   type LiveNavigationState,
   type RecordedBreadcrumb,
 } from './core/navigation/liveTracker';
-import { TrailMap } from './components/TrailMap';
-import { ElevationProfile } from './components/ElevationProfile';
-import { PhoneNavHud } from './components/PhoneNavHud';
-import { GpxToolsPanel } from './components/GpxToolsPanel';
+import { ExploreScreen } from './components/ExploreScreen';
+import { NavigateScreen } from './components/NavigateScreen';
 import { WeatherPanel } from './components/WeatherPanel';
 import { SafetyPanel } from './components/SafetyPanel';
 
-type TabId = 'map' | 'gpx' | 'weather' | 'safety';
+type TabId = 'explore' | 'map' | 'weather' | 'safety';
 
 export const App: React.FC = () => {
   const storage = useMemo(() => getTrailStorage(), []);
   const [routes, setRoutes] = useState<TrailRoute[]>(() => createSampleRoutes());
   const [activeRouteId, setActiveRouteId] = useState<string>(() => createSampleRoutes()[0].id);
-  const [activeTab, setActiveTab] = useState<TabId>('map');
+  const [activeTab, setActiveTab] = useState<TabId>('explore');
   const [theme, setTheme] = useState<'daylight' | 'night'>('daylight');
   const [batterySaver, setBatterySaver] = useState(false);
   const [isOnline, setIsOnline] = useState<boolean>(
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
-  const [hoveredPoint, setHoveredPoint] = useState<TrackPoint | null>(null);
   const [weatherCache, setWeatherCache] = useState<RouteWeatherCache | null>(null);
   const [queueItems, setQueueItems] = useState<QueuedSafetyItem[]>([]);
   const [diagnostics, setDiagnostics] = useState<StorageDiagnostics | null>(null);
@@ -56,7 +44,7 @@ export const App: React.FC = () => {
   const [toast, setToast] = useState<string | null>(null);
   const [pendingSharedRoute, setPendingSharedRoute] = useState<TrailRoute | null>(null);
 
-  // Phone-Only Live GPS Navigation & Crash-Proof Breadcrumb Session (No Smartwatch Required)
+  // Phone-only live GPS tracking & crash-proof session state
   const [isTracking, setIsTracking] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [breadcrumbs, setBreadcrumbs] = useState<RecordedBreadcrumb[]>([]);
@@ -64,22 +52,19 @@ export const App: React.FC = () => {
   const geoWatchIdRef = useRef<number | null>(null);
   const simIdxRef = useRef<number>(0);
   const lastAlertAtRef = useRef<number>(0);
-
   const safetyQueueRef = useRef<SafetyOfflineQueue | null>(null);
 
   const notify = (msg: string) => {
     setToast(msg);
     window.setTimeout(() => {
       setToast((curr) => (curr === msg ? null : curr));
-    }, 3600);
+    }, 3200);
   };
 
-  // Apply outdoor Daylight / Night theme to root
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
   }, [theme]);
 
-  // Boot persistent storage, load saved routes, detect shared `#bundle=` link, attach safety queue
   useEffect(() => {
     let cleanupConnectivity: (() => void) | undefined;
 
@@ -99,7 +84,7 @@ export const App: React.FC = () => {
         setActiveRouteId(samples[0].id);
       }
 
-      // Crash / Refresh Recovery: restore any active phone GPS hike session automatically
+      // Recover active phone GPS hike after refresh/crash
       const recovered = await loadActiveSession(storage);
       if (recovered && recovered.isActive) {
         const matching = loadedRoutes.find((r) => r.id === recovered.routeId) ?? loadedRoutes[0];
@@ -108,6 +93,7 @@ export const App: React.FC = () => {
           setBreadcrumbs(recovered.breadcrumbs);
           setElapsedSec(recovered.elapsedSec);
           setIsTracking(true);
+          setActiveTab('map');
           if (recovered.breadcrumbs.length > 0) {
             const last = recovered.breadcrumbs[recovered.breadcrumbs.length - 1];
             setNavState(
@@ -121,24 +107,21 @@ export const App: React.FC = () => {
               )
             );
           }
-          notify(`Recovered active hike (${recovered.breadcrumbs.length} GPS breadcrumbs preserved).`);
+          notify(`Recovered active hike (${recovered.breadcrumbs.length} GPS points).`);
         }
       }
 
-      // Check for 1-tap share link in URL hash
       if (window.location.hash.includes('#bundle=')) {
         try {
           const decoded = decodeRouteFromShareHash(window.location.hash);
           if (decoded) setPendingSharedRoute(decoded);
         } catch {
-          // ignore malformed hash
+          // ignore
         }
       }
 
-      const diag = await storage.getDiagnostics();
-      setDiagnostics(diag);
+      setDiagnostics(await storage.getDiagnostics());
 
-      // Initialize offline-first safety queue
       const queue = new SafetyOfflineQueue({
         storage,
         endpointUrl: '/api/safety/checkin',
@@ -166,25 +149,28 @@ export const App: React.FC = () => {
     [routes, activeRouteId]
   );
 
-  // Load cached weather for the active route whenever route changes
   useEffect(() => {
     if (!activeRoute) return;
     storage.getWeatherCache(activeRoute.id).then((c) => setWeatherCache(c));
   }, [activeRoute, storage]);
 
-  // Elapsed timer while phone GPS tracking is active
   useEffect(() => {
     if (!isTracking) return;
     const id = window.setInterval(() => setElapsedSec((s) => s + 1), 1000);
     return () => window.clearInterval(id);
   }, [isTracking]);
 
-  const recordPositionFix = (lat: number, lon: number, ele: number | null, accuracyM: number | null) => {
-    if (!activeRoute) return;
+  const recordPositionFix = (
+    targetRoute: TrailRoute,
+    lat: number,
+    lon: number,
+    ele: number | null,
+    accuracyM: number | null
+  ) => {
     const fix: RecordedBreadcrumb = { lat, lon, ele, accuracyM, timestamp: Date.now() };
     setBreadcrumbs((prev) => {
       const next = [...prev, fix];
-      const evaluated = evaluateNavigationState(lat, lon, ele, activeRoute, next, elapsedSec);
+      const evaluated = evaluateNavigationState(lat, lon, ele, targetRoute, next, elapsedSec);
       setNavState(evaluated);
 
       if (evaluated.isOffCourse && Date.now() - lastAlertAtRef.current > 12_000) {
@@ -193,7 +179,7 @@ export const App: React.FC = () => {
       }
 
       saveActiveSession(storage, {
-        routeId: activeRoute.id,
+        routeId: targetRoute.id,
         startedAt: Date.now() - elapsedSec * 1000,
         elapsedSec,
         breadcrumbs: next,
@@ -205,17 +191,17 @@ export const App: React.FC = () => {
     });
   };
 
-  const handleStartTracking = () => {
-    if (!activeRoute) return;
+  const startTrackingForRoute = (targetRoute: TrailRoute) => {
     setIsTracking(true);
-    if (activeRoute.points.length > 0 && breadcrumbs.length === 0) {
-      const p0 = activeRoute.points[0];
-      recordPositionFix(p0.lat, p0.lon, p0.smoothEle ?? p0.ele, 10);
+    if (targetRoute.points.length > 0 && breadcrumbs.length === 0) {
+      const p0 = targetRoute.points[0];
+      recordPositionFix(targetRoute, p0.lat, p0.lon, p0.smoothEle ?? p0.ele, 10);
     }
     if (navigator.geolocation && geoWatchIdRef.current === null) {
       geoWatchIdRef.current = navigator.geolocation.watchPosition(
         (pos) => {
           recordPositionFix(
+            targetRoute,
             pos.coords.latitude,
             pos.coords.longitude,
             pos.coords.altitude,
@@ -226,7 +212,7 @@ export const App: React.FC = () => {
         { enableHighAccuracy: true, maximumAge: 5000, timeout: 10000 }
       );
     }
-    notify('Phone GPS tracking started (auto-saved against crash/refresh).');
+    notify('Phone GPS navigation active.');
   };
 
   const handlePauseTracking = () => {
@@ -235,7 +221,7 @@ export const App: React.FC = () => {
       geoWatchIdRef.current = null;
     }
     setIsTracking(false);
-    notify('Phone GPS paused.');
+    notify('Navigation paused.');
   };
 
   const handleStopTracking = async () => {
@@ -245,17 +231,20 @@ export const App: React.FC = () => {
     setElapsedSec(0);
     simIdxRef.current = 0;
     await clearActiveSession(storage);
-    notify('Hike session finished & cleared.');
+    notify('Hike finished.');
   };
 
   const handleSimulateStep = (offCourse: boolean) => {
     if (!activeRoute || activeRoute.points.length === 0) return;
     simIdxRef.current = Math.min(activeRoute.points.length - 1, simIdxRef.current + 5);
     const pt = activeRoute.points[simIdxRef.current];
-    // Offset ~65m east when testing wrong-turn alert
-    const lat = pt.lat;
-    const lon = offCourse ? pt.lon + 0.0006 : pt.lon;
-    recordPositionFix(lat, lon, pt.smoothEle ?? pt.ele, 6);
+    recordPositionFix(
+      activeRoute,
+      offCourse ? pt.lat + 0.0009 : pt.lat,
+      pt.lon,
+      pt.smoothEle ?? pt.ele,
+      6
+    );
   };
 
   const handleAddRoute = async (route: TrailRoute) => {
@@ -270,9 +259,13 @@ export const App: React.FC = () => {
     setRoutes((prev) => prev.map((r) => (r.id === route.id ? route : r)));
   };
 
-  const handleUpdateWeather = async (cache: RouteWeatherCache) => {
-    await storage.saveWeatherCache(cache);
-    setWeatherCache(cache);
+  const handleNavigateRoute = (id: string, autoStart: boolean) => {
+    setActiveRouteId(id);
+    setActiveTab('map');
+    const target = routes.find((r) => r.id === id);
+    if (autoStart && target) {
+      startTrackingForRoute(target);
+    }
   };
 
   const handleAcceptSharedRoute = async () => {
@@ -280,7 +273,7 @@ export const App: React.FC = () => {
     await handleAddRoute(pendingSharedRoute);
     setPendingSharedRoute(null);
     window.history.replaceState(null, '', window.location.pathname);
-    notify(`Imported & cached shared route: ${pendingSharedRoute.name}`);
+    notify(`Imported shared trail: ${pendingSharedRoute.name}`);
   };
 
   const pendingSafetyCount = queueItems.filter(
@@ -289,190 +282,138 @@ export const App: React.FC = () => {
   const hazardCount = weatherCache?.hazards.length ?? 0;
 
   return (
-    <div className="app-shell">
-      {/* Apple-Style Translucent Navigation Bar */}
-      <header className="top-bar">
-        <div className="brand-group">
-          <span className="brand-wordmark">TrailPulse</span>
-          <select
-            className="route-select"
-            aria-label="Select trail route"
-            value={activeRoute?.id ?? ''}
-            onChange={(e) => setActiveRouteId(e.target.value)}
-          >
-            {routes.map((r) => (
-              <option key={r.id} value={r.id}>
-                {r.name}
-              </option>
-            ))}
-          </select>
-        </div>
-
-        <div className="top-actions">
-          <span className="status-dot-pill">
-            <span className={`status-dot ${isOnline ? 'online' : 'offline'}`} />
-            {isOnline ? 'Online' : 'Offline'}
-          </span>
-
-          <button
-            className={`icon-btn ${batterySaver ? 'active' : ''}`}
-            onClick={() => {
-              setBatterySaver((b) => !b);
-              notify(!batterySaver ? 'Battery Saver enabled' : 'Battery Saver off');
-            }}
-            title="Toggle Battery-Saver Map Mode"
-          >
-            <BatteryCharging size={17} />
-          </button>
-
-          <button
-            className="icon-btn"
-            onClick={() => setTheme((t) => (t === 'daylight' ? 'night' : 'daylight'))}
-            title="Toggle Daylight / OLED Night Mode"
-          >
-            {theme === 'daylight' ? <Moon size={17} /> : <Sun size={17} />}
-          </button>
-        </div>
-      </header>
-
-      {/* One-Tap Shared Route Banner */}
+    <div className="app-viewport">
       {pendingSharedRoute && (
         <div
           style={{
-            background: 'var(--accent)',
-            color: 'var(--accent-contrast)',
-            padding: '10px 14px',
+            background: 'var(--trail)',
+            color: '#ffffff',
+            padding: '12px 16px',
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'space-between',
             gap: 10,
-            fontWeight: 700,
+            zIndex: 50,
+            fontSize: 14,
+            fontWeight: 600,
           }}
         >
-          <span>
-            Shared trail received: {pendingSharedRoute.name} ({pendingSharedRoute.smoothedStats.distanceKm}km)
-          </span>
-          <button className="btn btn-secondary btn-sm" onClick={handleAcceptSharedRoute}>
-            Import & Cache Offline
+          <span>Shared trail: {pendingSharedRoute.name}</span>
+          <button
+            className="btn btn-sm"
+            style={{ background: '#ffffff', color: '#000000' }}
+            onClick={handleAcceptSharedRoute}
+          >
+            Save Offline
           </button>
         </div>
       )}
 
-      {/* Main Content Area */}
-      <main className="main-area">
-        {activeTab === 'map' && activeRoute && (
-          <>
-            <TrailMap
-              route={activeRoute}
-              theme={theme}
-              batterySaver={batterySaver}
-              pmtilesUrl={pmtilesUrl}
-              hoveredPoint={hoveredPoint}
-              breadcrumbs={breadcrumbs}
-            />
-            <div className="map-sheet">
-              <div className="sheet-grabber" />
-              <PhoneNavHud
-                route={activeRoute}
-                isTracking={isTracking}
-                elapsedSec={elapsedSec}
-                navState={navState}
-                hazardCount={hazardCount}
-                onStartTracking={handleStartTracking}
-                onPauseTracking={handlePauseTracking}
-                onStopTracking={handleStopTracking}
-                onSimulateStep={handleSimulateStep}
-              />
-              <ElevationProfile route={activeRoute} onHoverPoint={setHoveredPoint} />
-            </div>
-          </>
-        )}
+      {activeTab === 'explore' && activeRoute && (
+        <ExploreScreen
+          routes={routes}
+          activeRouteId={activeRoute.id}
+          diagnostics={diagnostics}
+          pmtilesUrl={pmtilesUrl}
+          onChangePmtilesUrl={setPmtilesUrl}
+          onSelectRoute={setActiveRouteId}
+          onNavigateRoute={handleNavigateRoute}
+          onAddRoute={handleAddRoute}
+          onUpdateRoute={handleUpdateRoute}
+          onRefreshDiagnostics={async () => setDiagnostics(await storage.getDiagnostics())}
+          onNotify={notify}
+        />
+      )}
 
-        {activeTab === 'gpx' && activeRoute && (
-          <GpxToolsPanel
-            routes={routes}
-            activeRoute={activeRoute}
-            diagnostics={diagnostics}
-            pmtilesUrl={pmtilesUrl}
-            onChangePmtilesUrl={setPmtilesUrl}
-            onSelectRoute={(id) => {
-              setActiveRouteId(id);
-              setActiveTab('map');
-            }}
-            onAddRoute={handleAddRoute}
-            onUpdateRoute={handleUpdateRoute}
-            onRefreshDiagnostics={async () => setDiagnostics(await storage.getDiagnostics())}
-            onNotify={notify}
-          />
-        )}
+      {activeTab === 'map' && activeRoute && (
+        <NavigateScreen
+          routes={routes}
+          route={activeRoute}
+          isOnline={isOnline}
+          theme={theme}
+          batterySaver={batterySaver}
+          pmtilesUrl={pmtilesUrl}
+          isTracking={isTracking}
+          elapsedSec={elapsedSec}
+          breadcrumbs={breadcrumbs}
+          navState={navState}
+          onSelectRoute={setActiveRouteId}
+          onToggleTheme={() => setTheme((t) => (t === 'daylight' ? 'night' : 'daylight'))}
+          onToggleBatterySaver={() => setBatterySaver((b) => !b)}
+          onStartTracking={() => startTrackingForRoute(activeRoute)}
+          onPauseTracking={handlePauseTracking}
+          onStopTracking={handleStopTracking}
+          onSimulateStep={handleSimulateStep}
+        />
+      )}
 
-        {activeTab === 'weather' && activeRoute && (
-          <WeatherPanel
-            route={activeRoute}
-            weatherCache={weatherCache}
-            isOnline={isOnline}
-            onUpdateWeather={handleUpdateWeather}
-            onNotify={notify}
-          />
-        )}
+      {activeTab === 'weather' && activeRoute && (
+        <WeatherPanel
+          route={activeRoute}
+          weatherCache={weatherCache}
+          isOnline={isOnline}
+          onUpdateWeather={async (cache) => {
+            await storage.saveWeatherCache(cache);
+            setWeatherCache(cache);
+          }}
+          onNotify={notify}
+        />
+      )}
 
-        {activeTab === 'safety' && activeRoute && (
-          <SafetyPanel
-            route={activeRoute}
-            isOnline={isOnline}
-            liveCompletedKm={navState?.completedKm}
-            queueItems={queueItems}
-            onEnqueueCheckIn={async (payload: SafetyCheckInPayload) => {
-              await safetyQueueRef.current?.enqueue(payload);
-            }}
-            onFlushQueue={async () => {
-              const res = await safetyQueueRef.current?.flush(true);
-              notify(
-                res
-                  ? `Flushed ${res.sent} queued check-in(s). ${res.remaining} still pending.`
-                  : 'Queue flush attempted.'
-              );
-            }}
-            onNotify={notify}
-          />
-        )}
-      </main>
+      {activeTab === 'safety' && activeRoute && (
+        <SafetyPanel
+          route={activeRoute}
+          isOnline={isOnline}
+          liveCompletedKm={navState?.completedKm}
+          queueItems={queueItems}
+          onEnqueueCheckIn={async (payload: SafetyCheckInPayload) => {
+            await safetyQueueRef.current?.enqueue(payload);
+          }}
+          onFlushQueue={async () => {
+            const res = await safetyQueueRef.current?.flush(true);
+            notify(res ? `Flushed ${res.sent} check-in(s).` : 'Queue checked.');
+          }}
+          onNotify={notify}
+        />
+      )}
 
-      {/* Bottom Mobile-First Navigation */}
-      <nav className="bottom-nav">
-        <button
-          className={`nav-tab ${activeTab === 'map' ? 'active' : ''}`}
-          onClick={() => setActiveTab('map')}
-        >
-          <MapIcon size={22} />
-          <span>Topo Map</span>
-        </button>
-        <button
-          className={`nav-tab ${activeTab === 'gpx' ? 'active' : ''}`}
-          onClick={() => setActiveTab('gpx')}
-        >
-          <Route size={22} />
-          <span>GPX & Cache</span>
-        </button>
-        <button
-          className={`nav-tab ${activeTab === 'weather' ? 'active' : ''}`}
-          onClick={() => setActiveTab('weather')}
-        >
-          <CloudSun size={22} />
-          <span>Weather</span>
-          {hazardCount > 0 && <span className="nav-badge">{hazardCount}</span>}
-        </button>
-        <button
-          className={`nav-tab ${activeTab === 'safety' ? 'active' : ''}`}
-          onClick={() => setActiveTab('safety')}
-        >
-          <ShieldAlert size={22} />
-          <span>Safety</span>
-          {pendingSafetyCount > 0 && <span className="nav-badge">{pendingSafetyCount}</span>}
-        </button>
-      </nav>
+      {/* Hide Bottom Tab Bar during Full-Screen Active Navigation (Native App Flow!) */}
+      {!(activeTab === 'map' && isTracking) && (
+        <nav className="tabbar">
+          <button
+            className={`tab-btn ${activeTab === 'explore' ? 'active' : ''}`}
+            onClick={() => setActiveTab('explore')}
+          >
+            <Compass size={22} />
+            <span>Explore</span>
+          </button>
+          <button
+            className={`tab-btn ${activeTab === 'map' ? 'active' : ''}`}
+            onClick={() => setActiveTab('map')}
+          >
+            <MapIcon size={22} />
+            <span>Map</span>
+          </button>
+          <button
+            className={`tab-btn ${activeTab === 'weather' ? 'active' : ''}`}
+            onClick={() => setActiveTab('weather')}
+          >
+            <CloudSun size={22} />
+            <span>Weather</span>
+            {hazardCount > 0 && <span className="tab-badge">{hazardCount}</span>}
+          </button>
+          <button
+            className={`tab-btn ${activeTab === 'safety' ? 'active' : ''}`}
+            onClick={() => setActiveTab('safety')}
+          >
+            <Shield size={22} />
+            <span>Safety</span>
+            {pendingSafetyCount > 0 && <span className="tab-badge">{pendingSafetyCount}</span>}
+          </button>
+        </nav>
+      )}
 
-      {toast && <div className="toast-banner">{toast}</div>}
+      {toast && <div className="toast-pill">{toast}</div>}
     </div>
   );
 };
