@@ -4,13 +4,15 @@ import type {
   QueuedSafetyItem,
   RouteWeatherCache,
   SafetyCheckInPayload,
+  SafetyStatusType,
   StorageDiagnostics,
   TrailRoute,
 } from './types';
 import { createSampleRoutes } from './core/gpx/sampleRoutes';
 import { getTrailStorage } from './core/storage/storageAdapter';
 import { decodeRouteFromShareHash } from './core/bundle/shareBundle';
-import { SafetyOfflineQueue } from './core/safety/offlineQueue';
+import { captureDeviceTelemetry, SafetyOfflineQueue } from './core/safety/offlineQueue';
+import { buildWhatsAppShareUrl } from './core/safety/whatsapp';
 import {
   clearActiveSession,
   evaluateNavigationState,
@@ -24,6 +26,12 @@ import { ExploreScreen } from './components/ExploreScreen';
 import { NavigateScreen } from './components/NavigateScreen';
 import { WeatherPanel } from './components/WeatherPanel';
 import { SafetyPanel } from './components/SafetyPanel';
+import { OnboardingSheet } from './components/OnboardingSheet';
+import {
+  PostHikeFinishSheet,
+  PreStartSafetySheet,
+  type PreStartSafetyConfig,
+} from './components/PreStartSafetySheet';
 
 type TabId = 'explore' | 'map' | 'weather' | 'safety';
 
@@ -43,6 +51,15 @@ export const App: React.FC = () => {
   const [pmtilesUrl, setPmtilesUrl] = useState('');
   const [toast, setToast] = useState<string | null>(null);
   const [pendingSharedRoute, setPendingSharedRoute] = useState<TrailRoute | null>(null);
+
+  // User journey lifecycle sheets
+  const [onboardingOpen, setOnboardingOpen] = useState<boolean>(
+    () => typeof localStorage !== 'undefined' && localStorage.getItem('tp_onboarded_v1') !== 'true'
+  );
+  const [preStartOpen, setPreStartOpen] = useState(false);
+  const [postHikeOpen, setPostHikeOpen] = useState(false);
+  const [activeWatchdogId, setActiveWatchdogId] = useState<string | null>(null);
+  const [activeSafetyConfig, setActiveSafetyConfig] = useState<PreStartSafetyConfig | null>(null);
 
   // Phone-only live GPS tracking & crash-proof session state
   const [isTracking, setIsTracking] = useState(false);
@@ -262,10 +279,205 @@ export const App: React.FC = () => {
   const handleNavigateRoute = (id: string, autoStart: boolean) => {
     setActiveRouteId(id);
     setActiveTab('map');
-    const target = routes.find((r) => r.id === id);
-    if (autoStart && target) {
-      startTrackingForRoute(target);
+    if (autoStart) {
+      setPreStartOpen(true);
     }
+  };
+
+  const getConfiguredContacts = () => {
+    const emails = (localStorage.getItem('tp_contacts') || '')
+      .split(/[,;\s]+/)
+      .map((s) => s.trim())
+      .filter((s) => s.includes('@'));
+    const telegramChatIds = (localStorage.getItem('tp_telegram') || '')
+      .split(/[,;\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const whatsappPhone = (localStorage.getItem('tp_whatsapp') || '').trim() || undefined;
+    const hikerName = (localStorage.getItem('tp_hiker') || 'Trail Runner').trim() || 'Trail Runner';
+    return { emails, telegramChatIds, whatsappPhone, hikerName };
+  };
+
+  const dispatchSafetyMessage = async (
+    targetRoute: TrailRoute,
+    type: SafetyStatusType,
+    opts: {
+      note?: string;
+      delayMinutes?: number;
+      viaWhatsAppOnly?: boolean;
+      useWhatsApp?: boolean;
+      useTelegram?: boolean;
+      useEmail?: boolean;
+      watchdogId?: string | null;
+    } = {}
+  ) => {
+    const { emails, telegramChatIds, whatsappPhone, hikerName } = getConfiguredContacts();
+    const telemetry = await captureDeviceTelemetry();
+    const done = navState?.completedKm ?? 0;
+    const remaining = Math.max(0, Number((targetRoute.smoothedStats.distanceKm - done).toFixed(2)));
+    const newEtaIso = opts.delayMinutes
+      ? new Date(Date.now() + opts.delayMinutes * 60_000).toISOString()
+      : undefined;
+
+    if (opts.viaWhatsAppOnly || opts.useWhatsApp) {
+      const url = buildWhatsAppShareUrl({
+        phone: whatsappPhone,
+        type,
+        hikerName,
+        trailName: targetRoute.name,
+        lat: telemetry.lat ?? targetRoute.points[0]?.lat ?? null,
+        lon: telemetry.lon ?? targetRoute.points[0]?.lon ?? null,
+        batteryPct: telemetry.batteryPct,
+        completedKm: done,
+        remainingKm: remaining,
+        newEtaIso,
+        message: opts.note,
+      });
+      window.open(url, '_blank', 'noopener,noreferrer');
+      if (opts.viaWhatsAppOnly) {
+        notify('Opened WhatsApp with GPS pin & battery %.');
+        return;
+      }
+    }
+
+    const selectedEmails = opts.useEmail === false ? [] : emails;
+    const selectedTelegram = opts.useTelegram === false ? [] : telegramChatIds;
+    if (selectedEmails.length === 0 && selectedTelegram.length === 0) {
+      if (!opts.useWhatsApp) {
+        notify('No Email or Telegram contact configured — add in Safety.');
+      }
+      return;
+    }
+
+    const payload: SafetyCheckInPayload = {
+      id: `chk-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      type,
+      hikerName,
+      trailName: targetRoute.name,
+      timestamp: new Date().toISOString(),
+      lat: telemetry.lat ?? targetRoute.points[0]?.lat ?? null,
+      lon: telemetry.lon ?? targetRoute.points[0]?.lon ?? null,
+      accuracyM: telemetry.accuracyM,
+      batteryPct: telemetry.batteryPct,
+      completedKm: done,
+      remainingKm: remaining,
+      newEtaIso,
+      message: opts.note,
+      emergencyContacts: selectedEmails,
+      telegramChatIds: selectedTelegram,
+      whatsappPhone,
+      watchdogSessionId: opts.watchdogId ?? activeWatchdogId ?? undefined,
+    };
+
+    await safetyQueueRef.current?.enqueue(payload);
+    notify(
+      isOnline
+        ? `${type.toUpperCase()} alert dispatched.`
+        : 'Offline: queued locally, will auto-send when signal returns.'
+    );
+  };
+
+  const handleConfirmPreStart = async (config: PreStartSafetyConfig) => {
+    if (!activeRoute) return;
+    setActiveSafetyConfig(config);
+    setPreStartOpen(false);
+
+    const { emails, telegramChatIds, hikerName } = getConfiguredContacts();
+    let armedId: string | null = null;
+
+    if (config.armWatchdog && ((config.useEmail && emails.length > 0) || (config.useTelegram && telegramChatIds.length > 0))) {
+      try {
+        const telemetry = await captureDeviceTelemetry();
+        const expectedCheckInAt = new Date(
+          Date.now() + config.watchdogHours * 3600_000
+        ).toISOString();
+        const res = await fetch('/api/safety/watchdog/arm', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            hikerName,
+            trailName: activeRoute.name,
+            emergencyContacts: config.useEmail ? emails : [],
+            telegramChatIds: config.useTelegram ? telegramChatIds : [],
+            expectedCheckInAt,
+            graceMinutes: config.graceMinutes,
+            lastLat: telemetry.lat ?? activeRoute.points[0]?.lat ?? null,
+            lastLon: telemetry.lon ?? activeRoute.points[0]?.lon ?? null,
+            lastBatteryPct: telemetry.batteryPct,
+            remainingKm: activeRoute.smoothedStats.distanceKm,
+          }),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as { session?: { id: string } };
+          if (data.session?.id) {
+            armedId = data.session.id;
+            setActiveWatchdogId(armedId);
+          }
+        }
+      } catch {
+        // Static hosting or offline — do not block starting the hike
+      }
+    }
+
+    if (config.sendStartingCheckIn) {
+      await dispatchSafetyMessage(activeRoute, 'safe', {
+        note: `Starting hike (est. ${config.watchdogHours}h)`,
+        useWhatsApp: config.useWhatsApp,
+        useTelegram: config.useTelegram,
+        useEmail: config.useEmail,
+        watchdogId: armedId,
+      });
+    }
+
+    startTrackingForRoute(activeRoute);
+  };
+
+  const handleQuickSafetyAction = async (
+    type: SafetyStatusType,
+    delayMinutes?: number,
+    viaWhatsApp?: boolean
+  ) => {
+    if (!activeRoute) return;
+    await dispatchSafetyMessage(activeRoute, type, {
+      viaWhatsAppOnly: viaWhatsApp,
+      useWhatsApp: viaWhatsApp ?? false,
+      useTelegram: activeSafetyConfig?.useTelegram ?? true,
+      useEmail: activeSafetyConfig?.useEmail ?? true,
+      delayMinutes,
+      note:
+        type === 'emergency'
+          ? 'In-hike Emergency SOS triggered'
+          : delayMinutes
+            ? `Running ${delayMinutes}m behind schedule`
+            : 'Mid-hike check-in',
+    });
+  };
+
+  const handleSendFinishedSafely = async () => {
+    if (!activeRoute) return;
+    if (activeWatchdogId) {
+      try {
+        await fetch('/api/safety/watchdog/disarm', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sessionId: activeWatchdogId }),
+        });
+      } catch {
+        // ignore if server unreachable
+      }
+      setActiveWatchdogId(null);
+    }
+
+    await dispatchSafetyMessage(activeRoute, 'safe', {
+      note: `Finished hike safely (${(navState?.recordedDistanceKm ?? 0).toFixed(2)} km recorded)`,
+      useWhatsApp: activeSafetyConfig?.useWhatsApp ?? false,
+      useTelegram: activeSafetyConfig?.useTelegram ?? true,
+      useEmail: activeSafetyConfig?.useEmail ?? true,
+    });
+
+    setPostHikeOpen(false);
+    setActiveSafetyConfig(null);
+    await handleStopTracking();
   };
 
   const handleAcceptSharedRoute = async () => {
@@ -314,12 +526,21 @@ export const App: React.FC = () => {
           routes={routes}
           activeRouteId={activeRoute.id}
           diagnostics={diagnostics}
+          weatherCache={weatherCache}
+          isOnline={isOnline}
           pmtilesUrl={pmtilesUrl}
           onChangePmtilesUrl={setPmtilesUrl}
           onSelectRoute={setActiveRouteId}
           onNavigateRoute={handleNavigateRoute}
           onAddRoute={handleAddRoute}
           onUpdateRoute={handleUpdateRoute}
+          onUpdateWeather={async (cache) => {
+            await storage.saveWeatherCache(cache);
+            setWeatherCache(cache);
+          }}
+          onOpenWeatherTab={() => setActiveTab('weather')}
+          onOpenSafetyTab={() => setActiveTab('safety')}
+          onOpenOnboarding={() => setOnboardingOpen(true)}
           onRefreshDiagnostics={async () => setDiagnostics(await storage.getDiagnostics())}
           onNotify={notify}
         />
@@ -340,9 +561,10 @@ export const App: React.FC = () => {
           onSelectRoute={setActiveRouteId}
           onToggleTheme={() => setTheme((t) => (t === 'daylight' ? 'night' : 'daylight'))}
           onToggleBatterySaver={() => setBatterySaver((b) => !b)}
-          onStartTracking={() => startTrackingForRoute(activeRoute)}
+          onRequestStart={() => setPreStartOpen(true)}
           onPauseTracking={handlePauseTracking}
-          onStopTracking={handleStopTracking}
+          onRequestEnd={() => setPostHikeOpen(true)}
+          onQuickSafetyAction={handleQuickSafetyAction}
           onSimulateStep={handleSimulateStep}
         />
       )}
@@ -411,6 +633,43 @@ export const App: React.FC = () => {
             {pendingSafetyCount > 0 && <span className="tab-badge">{pendingSafetyCount}</span>}
           </button>
         </nav>
+      )}
+
+      <OnboardingSheet
+        open={onboardingOpen}
+        onComplete={() => setOnboardingOpen(false)}
+        onNotify={notify}
+      />
+
+      {activeRoute && (
+        <PreStartSafetySheet
+          open={preStartOpen}
+          route={activeRoute}
+          onClose={() => setPreStartOpen(false)}
+          onConfirmStart={handleConfirmPreStart}
+          onSkipStart={() => {
+            setPreStartOpen(false);
+            startTrackingForRoute(activeRoute);
+          }}
+        />
+      )}
+
+      {activeRoute && (
+        <PostHikeFinishSheet
+          open={postHikeOpen}
+          route={activeRoute}
+          recordedKm={navState?.recordedDistanceKm ?? 0}
+          elapsedSec={elapsedSec}
+          breadcrumbsCount={breadcrumbs.length}
+          hasActiveWatchdog={Boolean(activeWatchdogId)}
+          onSendFinishedSafely={handleSendFinishedSafely}
+          onFinishSilent={() => {
+            setPostHikeOpen(false);
+            setActiveSafetyConfig(null);
+            handleStopTracking();
+          }}
+          onClose={() => setPostHikeOpen(false)}
+        />
       )}
 
       {toast && <div className="toast-pill">{toast}</div>}

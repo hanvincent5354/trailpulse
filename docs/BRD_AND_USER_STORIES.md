@@ -1,4 +1,4 @@
-# TrailPulse — Business Requirements Document (BRD) & User Stories
+# TrailPulse — BRD v3.0: End-to-End User Journeys & Execution Plan
 
 See also:
 - `docs/ARCHITECTURE_DECISION.md`
@@ -7,27 +7,16 @@ See also:
 
 ---
 
-## 1. Executive Summary & Problem Statement
-
-TrailPulse is a **phone-first, eviction-proof offline hiking & ultra-trail app** built for everyday hikers and trail runners (Lake Toba 60K, CULTRA, MYULTRA, Malaysian jungle trails) who do not own a smartwatch.
-
-Core objectives:
-1. Unlock every safety- and navigation-critical feature that AllTrails locks behind AllTrails+ (MYR 49.90/yr) and Peak (MYR 109.90/yr) for free, with zero login wall.
-2. Deliver an **Apple Maps / iOS HIG-caliber interface** (SF Pro typography, tabular numerals, frosted glass bottom sheets, grouped inset lists—zero "AI-slop" text bubbles).
-3. Support **Email + Telegram + WhatsApp** safety check-ins and server-side Overdue Hiker Watchdog alerts with offline queuing and auto-flush on reconnect.
-4. Provide a clear, permanent **Android APK + Google Play Store** path so a browser refresh or OS cache eviction never leaves a hiker stranded in the jungle.
-
-## 2. Safety Messaging Requirements (What Is Needed From You)
-
-- **Telegram Bot API (Free, Automated):** Create a bot via `@BotFather` (`TELEGRAM_BOT_TOKEN`) and add it to your family/crew group (`TELEGRAM_CHAT_ID`). Supports automated Overdue Watchdog alerts + native interactive Telegram map pins (`sendLocation`).
-- **WhatsApp Tier A (Free, Zero Setup):** 1-tap `wa.me` deep link pre-filled with GPS pin, trail name, km remaining, battery %, and ETA. Requires no business account; hiker taps Send.
-- **WhatsApp Tier B (Automated Cloud API — Optional):** Requires a Meta Developer account + WhatsApp Business Cloud API app, a dedicated phone number not registered on personal WhatsApp, a Meta-approved utility message template, and `WHATSAPP_PHONE_NUMBER_ID` + `WHATSAPP_ACCESS_TOKEN`.
-- **Email (Resend / SMTP / Dev Outbox):** Automated check-ins and overdue watchdog alerts.
-
-## 3. User Stories Summary
-- `US-01`: Apple-like Map-First Experience (SF Pro, frosted sheets, OLED dark/daylight, tabular numerals)
-- `US-02`: AllTrails+ & Peak Unlocked Free (Offline maps, wrong-turn alerts, slope-grade coloring, flythrough preview, printable topo sheet, GPX export, custom routes, hourly weather)
-- `US-03`: Phone-Only Live GPS, Free Wrong-Turn Alert & Crash/Refresh Recovery
-- `US-04`: Multi-Channel Offline-Queued Safety Check-In (Email + Telegram + WhatsApp)
-- `US-05`: Zero-Setup 1-Tap WhatsApp Share (`wa.me`)
-- `US-06`: Server-Side Overdue Hiker Watchdog across Email, Telegram, and WhatsApp
+## 1. Core App Modes
+TrailPulse separates **Planning a Hike** from **Being On the Hike**:
+1. **New User Onboarding (First Open):** Zero-login 3-step sheet (Name + Safety Channels [WhatsApp / Telegram / Email] → GPS & Persistent Offline Storage → First Trail / Online Search / Import GPX).
+2. **Existing User — Pre-Hike Planning ("Going to the Hike"):**
+   - Search local trails **or search online OSM hiking trails** (free Overpass API + DEM elevation enrichment) and import in 1 tap.
+   - Trail Detail includes a **Pre-Hike Readiness Bar**: (1) Offline Topo Map cached, (2) Summit Weather & Hazards fetched/cached offline, (3) Safety Channels ready.
+   - Tapping **Start Hike** opens a sleek **Pre-Start Safety Gate**: choose channels (WhatsApp / Telegram / Email), optionally send "Starting Hike" check-in, and optionally arm the Overdue Watchdog (pre-filled with Naismith ETA) before stepping past the last bar of signal.
+3. **Existing User — Active Hike ("On the Hike"):**
+   - Opening the app while a hike is active drops straight into **Full-Screen Active Navigation** (auto-recovered across refreshes/reboots).
+   - Includes free **Wrong-Turn Alerts** (vibration + beep), **Pocket OLED HUD**, and a floating **Quick SOS / Check-In** button right on the map.
+   - Tapping **End** opens the **Post-Hike Safe-Finish Sheet** with actual distance/time and 1-tap **"Finished Safely & Disarm Watchdog"**.
+4. **Power User — Ultra-Trail & Crew Prep:**
+   - Race GPX import → Raw vs COROS-smoothed D+ & DEM check → Split/Merge aid-station legs → Custom Waypoints & Cutoffs → Offline Topo / Local PMTiles → Print Topo Sheet → 1-Tap `#bundle=` Crew Share Link.

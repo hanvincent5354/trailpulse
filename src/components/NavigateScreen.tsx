@@ -2,26 +2,30 @@ import React, { useEffect, useRef, useState } from 'react';
 import maplibregl from 'maplibre-gl';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import {
+  AlertOctagon,
   AlertTriangle,
   BatteryCharging,
   Check,
   CheckCircle2,
   ChevronDown,
+  Clock,
   Compass,
   Layers,
   LocateFixed,
   Maximize2,
+  MessageCircle,
   Moon,
   MoreHorizontal,
   Mountain,
   Navigation,
   Pause,
   Play,
+  ShieldAlert,
   Smartphone,
   Square,
   Sun,
 } from 'lucide-react';
-import type { TrackPoint, TrailRoute, WaypointType } from '../types';
+import type { SafetyStatusType, TrackPoint, TrailRoute, WaypointType } from '../types';
 import {
   buildOutdoorMapStyle,
   registerOfflineProtocols,
@@ -50,9 +54,14 @@ interface NavigateScreenProps {
   onSelectRoute: (id: string) => void;
   onToggleTheme: () => void;
   onToggleBatterySaver: () => void;
-  onStartTracking: () => void;
+  onRequestStart: () => void;
   onPauseTracking: () => void;
-  onStopTracking: () => void;
+  onRequestEnd: () => void;
+  onQuickSafetyAction: (
+    type: SafetyStatusType,
+    delayMinutes?: number,
+    viaWhatsApp?: boolean
+  ) => Promise<void>;
   onSimulateStep: (offCourse: boolean) => void;
 }
 
@@ -99,9 +108,10 @@ export const NavigateScreen: React.FC<NavigateScreenProps> = ({
   onSelectRoute,
   onToggleTheme,
   onToggleBatterySaver,
-  onStartTracking,
+  onRequestStart,
   onPauseTracking,
-  onStopTracking,
+  onRequestEnd,
+  onQuickSafetyAction,
   onSimulateStep,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -119,6 +129,7 @@ export const NavigateScreen: React.FC<NavigateScreenProps> = ({
   const [layersOpen, setLayersOpen] = useState(false);
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [simMenuOpen, setSimMenuOpen] = useState(false);
+  const [quickSosOpen, setQuickSosOpen] = useState(false);
   const [pocketMode, setPocketMode] = useState(false);
   const dragStartY = useRef<number | null>(null);
 
@@ -501,6 +512,16 @@ export const NavigateScreen: React.FC<NavigateScreenProps> = ({
 
       {/* Compact Apple Maps Floating Right Control Stack */}
       <div className="map-right-stack">
+        {isTracking && (
+          <button
+            className="map-stack-btn"
+            style={{ background: 'var(--danger)', color: '#ffffff' }}
+            onClick={() => setQuickSosOpen(true)}
+            aria-label="Quick SOS & Safety Check-In"
+          >
+            <ShieldAlert size={19} />
+          </button>
+        )}
         <button className={`map-stack-btn ${layersOpen || slopeMode ? 'active' : ''}`} onClick={() => setLayersOpen(true)} aria-label="Map layers">
           <Layers size={19} />
         </button>
@@ -546,7 +567,7 @@ export const NavigateScreen: React.FC<NavigateScreenProps> = ({
                 <button
                   className="btn btn-trail"
                   style={{ minHeight: 44, padding: '0 20px', borderRadius: 999, flexShrink: 0 }}
-                  onClick={onStartTracking}
+                  onClick={onRequestStart}
                 >
                   <Navigation size={16} /> Start
                 </button>
@@ -606,7 +627,7 @@ export const NavigateScreen: React.FC<NavigateScreenProps> = ({
                 <button className="btn btn-primary btn-sm" style={{ minHeight: 44 }} onClick={() => setPocketMode(true)}>
                   <Smartphone size={16} /> Pocket
                 </button>
-                <button className="btn btn-danger btn-sm" style={{ minHeight: 44 }} onClick={onStopTracking}>
+                <button className="btn btn-danger btn-sm" style={{ minHeight: 44 }} onClick={onRequestEnd}>
                   <Square size={15} /> End
                 </button>
               </div>
@@ -686,6 +707,62 @@ export const NavigateScreen: React.FC<NavigateScreenProps> = ({
               {r.id === route.id && <Check size={18} color="var(--accent)" />}
             </button>
           ))}
+        </div>
+      </ModalSheet>
+
+      {/* In-Hike Quick Safety / SOS Modal Sheet (no need to leave the map!) */}
+      <ModalSheet open={quickSosOpen} title="In-Hike Safety" onClose={() => setQuickSosOpen(false)}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <button
+            className="btn btn-trail btn-block"
+            style={{ minHeight: 52 }}
+            onClick={async () => {
+              await onQuickSafetyAction('safe');
+              setQuickSosOpen(false);
+            }}
+          >
+            <CheckCircle2 size={19} /> I&apos;m Safe — Check In
+          </button>
+          <button
+            className="btn btn-whatsapp btn-block"
+            style={{ minHeight: 48 }}
+            onClick={async () => {
+              await onQuickSafetyAction('safe', undefined, true);
+              setQuickSosOpen(false);
+            }}
+          >
+            <MessageCircle size={18} /> WhatsApp 1-Tap Pin
+          </button>
+          <div className="grid-2">
+            <button
+              className="btn btn-warn"
+              onClick={async () => {
+                await onQuickSafetyAction('delayed', 30);
+                setQuickSosOpen(false);
+              }}
+            >
+              <Clock size={16} /> Delayed +30m
+            </button>
+            <button
+              className="btn btn-warn"
+              onClick={async () => {
+                await onQuickSafetyAction('delayed', 60);
+                setQuickSosOpen(false);
+              }}
+            >
+              <Clock size={16} /> Delayed +1 hr
+            </button>
+          </div>
+          <button
+            className="btn btn-danger btn-block"
+            style={{ minHeight: 54 }}
+            onClick={async () => {
+              await onQuickSafetyAction('emergency');
+              setQuickSosOpen(false);
+            }}
+          >
+            <AlertOctagon size={20} /> Emergency SOS
+          </button>
         </div>
       </ModalSheet>
 

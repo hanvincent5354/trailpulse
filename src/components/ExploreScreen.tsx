@@ -3,10 +3,12 @@ import {
   AlertTriangle,
   Check,
   ChevronLeft,
+  CloudSun,
   Download,
   FileUp,
   GitMerge,
   Link2,
+  LocateFixed,
   MoreHorizontal,
   Navigation,
   Plus,
@@ -14,9 +16,12 @@ import {
   Scissors,
   Search,
   Share2,
+  Shield,
+  SlidersHorizontal,
   Trash2,
 } from 'lucide-react';
 import type {
+  RouteWeatherCache,
   StorageDiagnostics,
   TrailConditionNote,
   TrailRoute,
@@ -36,6 +41,12 @@ import {
 } from '../core/bundle/shareBundle';
 import { downloadRegionTiles, type TileDownloadProgress } from '../core/map/offlineTiles';
 import { projectWaypointDistanceKm } from '../core/gpx/math';
+import {
+  importOnlineTrailToRoute,
+  searchOnlineTrails,
+  type OnlineTrailCandidate,
+} from '../core/gpx/onlineSearch';
+import { fetchRouteWeather } from '../core/weather/openMeteo';
 import { RouteThumbnail } from './RouteThumbnail';
 import { ElevationProfile } from './ElevationProfile';
 import { ModalSheet } from './ModalSheet';
@@ -44,12 +55,18 @@ interface ExploreScreenProps {
   routes: TrailRoute[];
   activeRouteId: string;
   diagnostics: StorageDiagnostics | null;
+  weatherCache: RouteWeatherCache | null;
+  isOnline: boolean;
   pmtilesUrl: string;
   onChangePmtilesUrl: (url: string) => void;
   onSelectRoute: (id: string) => void;
   onNavigateRoute: (id: string, autoStart: boolean) => void;
   onAddRoute: (route: TrailRoute) => void;
   onUpdateRoute: (route: TrailRoute) => void;
+  onUpdateWeather: (cache: RouteWeatherCache) => void;
+  onOpenWeatherTab: () => void;
+  onOpenSafetyTab: () => void;
+  onOpenOnboarding: () => void;
   onRefreshDiagnostics: () => void;
   onNotify: (msg: string) => void;
 }
@@ -67,17 +84,30 @@ function downloadFile(filename: string, content: string, mime = 'application/oct
 export const ExploreScreen: React.FC<ExploreScreenProps> = ({
   routes,
   diagnostics,
+  weatherCache,
+  isOnline,
   pmtilesUrl,
   onChangePmtilesUrl,
   onSelectRoute,
   onNavigateRoute,
   onAddRoute,
   onUpdateRoute,
+  onUpdateWeather,
+  onOpenWeatherTab,
+  onOpenSafetyTab,
+  onOpenOnboarding,
   onRefreshDiagnostics,
   onNotify,
 }) => {
+  const [feedMode, setFeedMode] = useState<'local' | 'online'>('local');
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<'all' | 'ultra' | 'hard' | 'offline'>('all');
+  const [onlineQuery, setOnlineQuery] = useState('');
+  const [onlineSearching, setOnlineSearching] = useState(false);
+  const [onlineResults, setOnlineResults] = useState<OnlineTrailCandidate[]>([]);
+  const [onlineSearched, setOnlineSearched] = useState(false);
+  const [importingOnlineId, setImportingOnlineId] = useState<string | null>(null);
+  const [checkingWeather, setCheckingWeather] = useState(false);
   const [detailRouteId, setDetailRouteId] = useState<string | null>(null);
   const [detailSegment, setDetailSegment] = useState<'overview' | 'waypoints' | 'notes'>('overview');
 
@@ -312,14 +342,120 @@ export const ExploreScreen: React.FC<ExploreScreenProps> = ({
             </div>
           </div>
 
-          {/* Primary CTA: Navigate */}
+          {/* Pre-Hike Readiness Bar (Offline Map · Summit Weather · Safety) */}
+          {(() => {
+            const offlineReady = Boolean(detailRoute.offlineManifest.cachedAt);
+            const routeWeather =
+              weatherCache && weatherCache.routeId === detailRoute.id ? weatherCache : null;
+            const summitPoint = routeWeather?.points[1] ?? routeWeather?.points[0];
+            const hazardCount = routeWeather?.hazards.length ?? 0;
+            const safetyReady = Boolean(
+              (localStorage.getItem('tp_whatsapp') || '').trim() ||
+                (localStorage.getItem('tp_telegram') || '').trim() ||
+                (localStorage.getItem('tp_contacts') || '').includes('@')
+            );
+
+            const handleCheckWeatherInline = async () => {
+              if (routeWeather) {
+                onOpenWeatherTab();
+                return;
+              }
+              if (!isOnline) {
+                onNotify('Offline — connect briefly to cache summit weather.');
+                return;
+              }
+              setCheckingWeather(true);
+              try {
+                const fresh = await fetchRouteWeather(detailRoute);
+                onUpdateWeather(fresh);
+                onNotify(
+                  fresh.hazards.length > 0
+                    ? `Weather cached · ${fresh.hazards.length} advisory alert(s)!`
+                    : 'Summit weather cached offline.'
+                );
+              } catch {
+                onNotify('Weather fetch failed — check connection.');
+              } finally {
+                setCheckingWeather(false);
+              }
+            };
+
+            return (
+              <div className="ios-group" style={{ marginTop: 12, padding: '10px 8px' }}>
+                <div className="grid-3" style={{ gap: 6 }}>
+                  <button
+                    className="btn btn-sm"
+                    style={{
+                      flexDirection: 'column',
+                      gap: 2,
+                      minHeight: 54,
+                      background: offlineReady ? 'rgba(36, 138, 61, 0.12)' : 'var(--surface-alt)',
+                      color: offlineReady ? 'var(--safe)' : 'var(--text)',
+                    }}
+                    disabled={downloading}
+                    onClick={handleDownloadOffline}
+                  >
+                    <Download size={15} />
+                    <span style={{ fontSize: 11, fontWeight: 700 }}>
+                      {downloading ? 'Saving...' : offlineReady ? 'Map Ready' : 'Cache Map'}
+                    </span>
+                  </button>
+
+                  <button
+                    className="btn btn-sm"
+                    style={{
+                      flexDirection: 'column',
+                      gap: 2,
+                      minHeight: 54,
+                      background: hazardCount > 0
+                        ? 'rgba(217, 119, 6, 0.14)'
+                        : routeWeather
+                          ? 'rgba(36, 138, 61, 0.12)'
+                          : 'var(--surface-alt)',
+                      color: hazardCount > 0 ? 'var(--warn)' : routeWeather ? 'var(--safe)' : 'var(--text)',
+                    }}
+                    disabled={checkingWeather}
+                    onClick={handleCheckWeatherInline}
+                  >
+                    <CloudSun size={15} />
+                    <span style={{ fontSize: 11, fontWeight: 700 }}>
+                      {checkingWeather
+                        ? 'Checking...'
+                        : summitPoint
+                          ? `${Math.round(summitPoint.temperatureC)}°${hazardCount > 0 ? ' !' : ''}`
+                          : 'Weather'}
+                    </span>
+                  </button>
+
+                  <button
+                    className="btn btn-sm"
+                    style={{
+                      flexDirection: 'column',
+                      gap: 2,
+                      minHeight: 54,
+                      background: safetyReady ? 'rgba(36, 138, 61, 0.12)' : 'var(--surface-alt)',
+                      color: safetyReady ? 'var(--safe)' : 'var(--warn)',
+                    }}
+                    onClick={onOpenSafetyTab}
+                  >
+                    <Shield size={15} />
+                    <span style={{ fontSize: 11, fontWeight: 700 }}>
+                      {safetyReady ? 'Safety OK' : 'Set Safety'}
+                    </span>
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
+
+          {/* Primary CTA: Navigate (opens Pre-Start Safety Gate) */}
           <button
             className="btn btn-trail btn-block"
-            style={{ marginTop: 14, minHeight: 54 }}
+            style={{ marginTop: 12, minHeight: 54 }}
             onClick={() => onNavigateRoute(detailRoute.id, true)}
           >
             <Navigation size={19} />
-            Start Phone Navigation
+            Start Hike
           </button>
 
           {/* 4 Circular iOS Quick Actions */}
@@ -625,97 +761,251 @@ export const ExploreScreen: React.FC<ExploreScreenProps> = ({
     );
   }
 
+  const handleOnlineSearch = async (useNearMe = false) => {
+    if (!isOnline) {
+      onNotify('Online trail search requires internet access.');
+      return;
+    }
+    setOnlineSearching(true);
+    setOnlineSearched(true);
+    try {
+      let nearCoords: { lat: number; lon: number } | undefined;
+      if (useNearMe) {
+        if (!navigator.geolocation) {
+          onNotify('Geolocation unavailable on this device.');
+          setOnlineSearching(false);
+          return;
+        }
+        nearCoords = await new Promise<{ lat: number; lon: number }>((resolve, reject) => {
+          navigator.geolocation.getCurrentPosition(
+            (pos) => resolve({ lat: pos.coords.latitude, lon: pos.coords.longitude }),
+            (err) => reject(err),
+            { enableHighAccuracy: true, timeout: 8000 }
+          );
+        });
+      } else if (!onlineQuery.trim()) {
+        onNotify('Enter a mountain, hill, or trail name.');
+        setOnlineSearching(false);
+        return;
+      }
+
+      const hits = await searchOnlineTrails(onlineQuery, nearCoords);
+      setOnlineResults(hits);
+      if (hits.length === 0) {
+        onNotify('No named OSM hiking trails found there — try a broader area.');
+      }
+    } catch (err) {
+      onNotify(`Search failed: ${err instanceof Error ? err.message : 'OSM unavailable'}`);
+    } finally {
+      setOnlineSearching(false);
+    }
+  };
+
+  const handleImportOnline = async (candidate: OnlineTrailCandidate) => {
+    setImportingOnlineId(candidate.id);
+    try {
+      const route = await importOnlineTrailToRoute(candidate);
+      onAddRoute(route);
+      setFeedMode('local');
+      setDetailRouteId(route.id);
+      onNotify(`Imported ${route.name} (${route.smoothedStats.distanceKm} km, +${route.smoothedStats.elevationGainM}m)`);
+    } catch (err) {
+      onNotify(`Import failed: ${err instanceof Error ? err.message : 'Network error'}`);
+    } finally {
+      setImportingOnlineId(null);
+    }
+  };
+
   // --- EXPLORE / DISCOVER FEED SCREEN ---
   return (
     <div className="screen">
       <div className="ios-header">
         <h1 className="ios-large-title">Trails</h1>
-        <button
-          className="round-icon-btn"
-          style={{ background: 'var(--accent)', color: '#ffffff' }}
-          onClick={() => setImportOpen(true)}
-          aria-label="Import GPX"
-        >
-          <Plus size={20} />
-        </button>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <button
+            className="round-icon-btn"
+            onClick={onOpenOnboarding}
+            aria-label="Setup & onboarding"
+            title="Setup & Onboarding"
+          >
+            <SlidersHorizontal size={17} />
+          </button>
+          <button
+            className="round-icon-btn"
+            style={{ background: 'var(--accent)', color: '#ffffff' }}
+            onClick={() => setImportOpen(true)}
+            aria-label="Import GPX"
+          >
+            <Plus size={20} />
+          </button>
+        </div>
       </div>
 
       <div className="screen-scroll">
-        <div className="search-pill">
-          <Search size={17} color="var(--text-muted)" />
-          <input
-            placeholder="Search Lake Toba, Gunung Nuang..."
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-          />
+        {/* Segmented Switch: Saved Local Library vs Online OSM Search */}
+        <div className="segmented">
+          <button
+            className={`segmented-btn ${feedMode === 'local' ? 'active' : ''}`}
+            onClick={() => setFeedMode('local')}
+          >
+            My Trails ({routes.length})
+          </button>
+          <button
+            className={`segmented-btn ${feedMode === 'online' ? 'active' : ''}`}
+            onClick={() => setFeedMode('online')}
+          >
+            Search Online
+          </button>
         </div>
 
-        <div className="chip-row">
-          {(
-            [
-              ['all', 'All Trails'],
-              ['ultra', 'Ultra'],
-              ['hard', 'Hard'],
-              ['offline', 'Offline Ready'],
-            ] as const
-          ).map(([id, label]) => (
-            <button
-              key={id}
-              className={`chip ${filter === id ? 'active' : ''}`}
-              onClick={() => setFilter(id)}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-
-        {filteredRoutes.map((route) => {
-          const est = formatDurationRange(
-            computeNaismithTimeHours(
-              route.smoothedStats.distanceKm,
-              route.smoothedStats.elevationGainM
-            )
-          );
-          return (
-            <div
-              key={route.id}
-              className="trail-card"
-              onClick={() => {
-                onSelectRoute(route.id);
-                setDetailRouteId(route.id);
-              }}
-            >
-              <div className="trail-card-hero">
-                <RouteThumbnail route={route} height={154} />
-                <div className="trail-card-badges">
-                  <span className="hero-badge">{(route.difficulty || 'trail').toUpperCase()}</span>
-                  {route.offlineManifest.cachedAt && (
-                    <span className="hero-badge offline-ok">
-                      <Check size={12} /> Offline
-                    </span>
-                  )}
-                </div>
-              </div>
-              <div className="trail-card-body">
-                <h2 className="trail-card-title">{route.name}</h2>
-                <div className="trail-card-sub">{route.region || 'Imported GPX Route'}</div>
-                <div className="trail-card-metrics">
-                  <span>{route.smoothedStats.distanceKm} km</span>
-                  <span className="metric-dot">·</span>
-                  <span style={{ color: 'var(--trail)' }}>+{route.smoothedStats.elevationGainM}m</span>
-                  <span className="metric-dot">·</span>
-                  <span>{est}</span>
-                </div>
-              </div>
+        {feedMode === 'local' ? (
+          <>
+            <div className="search-pill">
+              <Search size={17} color="var(--text-muted)" />
+              <input
+                placeholder="Search saved trails..."
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+              />
             </div>
-          );
-        })}
 
-        {filteredRoutes.length === 0 && (
-          <div className="ios-group" style={{ padding: 24, textAlign: 'center' }}>
-            <div style={{ fontWeight: 700, marginBottom: 6 }}>No trails match this filter</div>
-            <div className="muted">Tap + to import any .gpx or .trailpulse.json file.</div>
-          </div>
+            <div className="chip-row">
+              {(
+                [
+                  ['all', 'All Trails'],
+                  ['ultra', 'Ultra'],
+                  ['hard', 'Hard'],
+                  ['offline', 'Offline Ready'],
+                ] as const
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  className={`chip ${filter === id ? 'active' : ''}`}
+                  onClick={() => setFilter(id)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            {filteredRoutes.map((route) => {
+              const est = formatDurationRange(
+                computeNaismithTimeHours(
+                  route.smoothedStats.distanceKm,
+                  route.smoothedStats.elevationGainM
+                )
+              );
+              return (
+                <div
+                  key={route.id}
+                  className="trail-card"
+                  onClick={() => {
+                    onSelectRoute(route.id);
+                    setDetailRouteId(route.id);
+                  }}
+                >
+                  <div className="trail-card-hero">
+                    <RouteThumbnail route={route} height={154} />
+                    <div className="trail-card-badges">
+                      <span className="hero-badge">{(route.difficulty || 'trail').toUpperCase()}</span>
+                      {route.offlineManifest.cachedAt && (
+                        <span className="hero-badge offline-ok">
+                          <Check size={12} /> Offline
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  <div className="trail-card-body">
+                    <h2 className="trail-card-title">{route.name}</h2>
+                    <div className="trail-card-sub">{route.region || 'Imported GPX Route'}</div>
+                    <div className="trail-card-metrics">
+                      <span>{route.smoothedStats.distanceKm} km</span>
+                      <span className="metric-dot">·</span>
+                      <span style={{ color: 'var(--trail)' }}>+{route.smoothedStats.elevationGainM}m</span>
+                      <span className="metric-dot">·</span>
+                      <span>{est}</span>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+
+            {filteredRoutes.length === 0 && (
+              <div className="ios-group" style={{ padding: 24, textAlign: 'center' }}>
+                <div style={{ fontWeight: 700, marginBottom: 6 }}>No trails match this filter</div>
+                <div className="muted">Tap + to import GPX or switch to Search Online.</div>
+              </div>
+            )}
+          </>
+        ) : (
+          <>
+            <div className="search-pill">
+              <Search size={17} color="var(--text-muted)" />
+              <input
+                placeholder="Try Bukit Gasing, Broga Hill, Lake Toba..."
+                value={onlineQuery}
+                onChange={(e) => setOnlineQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') handleOnlineSearch(false);
+                }}
+              />
+            </div>
+
+            <div className="grid-2" style={{ marginBottom: 14 }}>
+              <button
+                className="btn btn-primary btn-sm"
+                style={{ minHeight: 42 }}
+                disabled={onlineSearching || !isOnline}
+                onClick={() => handleOnlineSearch(false)}
+              >
+                <Search size={15} />
+                {onlineSearching ? 'Searching...' : 'Search'}
+              </button>
+              <button
+                className="btn btn-secondary btn-sm"
+                style={{ minHeight: 42 }}
+                disabled={onlineSearching || !isOnline}
+                onClick={() => handleOnlineSearch(true)}
+              >
+                <LocateFixed size={15} /> Near Me
+              </button>
+            </div>
+
+            {!isOnline && (
+              <div className="ios-group" style={{ padding: 18, textAlign: 'center' }}>
+                <div className="muted">Connect to internet to search OpenStreetMap hiking trails.</div>
+              </div>
+            )}
+
+            {onlineResults.length > 0 && (
+              <div className="ios-group">
+                {onlineResults.map((cand) => (
+                  <div className="ios-row" key={cand.id}>
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontWeight: 600, fontSize: 15 }}>{cand.name}</div>
+                      <div className="muted tabular">
+                        {cand.approxDistanceKm} km · {cand.surface || 'Trail'} · {cand.region}
+                      </div>
+                    </div>
+                    <button
+                      className="btn btn-trail btn-sm"
+                      disabled={importingOnlineId === cand.id}
+                      onClick={() => handleImportOnline(cand)}
+                    >
+                      {importingOnlineId === cand.id ? 'Importing...' : 'Import'}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {onlineSearched && !onlineSearching && onlineResults.length === 0 && isOnline && (
+              <div className="ios-group" style={{ padding: 20, textAlign: 'center' }}>
+                <div style={{ fontWeight: 600, marginBottom: 4 }}>No matching trails found</div>
+                <div className="muted">Try a broader location like &ldquo;Hulu Langat&rdquo; or &ldquo;Samosir&rdquo;.</div>
+              </div>
+            )}
+          </>
         )}
       </div>
 
